@@ -353,7 +353,8 @@ export function activate(context: vscode.ExtensionContext): void {
       await migrateDirectory(previous.modelDir, paths.modelDir);
       await migrateDirectory(previous.modelCacheDir, paths.modelCacheDir);
     }
-    info(`${BRAND} local engine directories: engine=${paths.engineRoot} models=${paths.modelDir} cache=${paths.modelCacheDir}`);
+    const backend = config().localEngineKind;
+    info(`${BRAND} local engine directories: backend=${backend} engine=${paths.engineRoot} models=${paths.modelDir}${backend === 'ovgenai' ? ` cache=${paths.modelCacheDir}` : ''}`);
     // Engine runtime internals (OV GenAI: ~85 chars below engineRoot) must fit
     // the Windows MAX_PATH of 260, including a custom tlc.local.engineDir.
     if (paths.engineRoot.length + 100 > 260) {
