@@ -13,6 +13,10 @@ Single-line suggestions only; completions are streamed from the legacy
 
 Development happens in feature branches cut from `main` (name: `feature/<topic>`). Code lands in `main` only via a squash-merge PR, done manually or when the user explicitly asks for it. Agents MUST NOT merge to `main` on their own.
 
+## Releases
+
+A release is a `vX.Y.Z` tag on a `main` commit, where `X.Y.Z` equals `package.json` version (bump via a small `release: X.Y.Z` PR — direct pushes to `main` are blocked by rulesets). CI builds and publishes the vsix; before that, add readable release notes: a short "What changed" per fix in plain language, **no commit lists and no "Full Changelog" links**.
+
 ## Commands
 
 ```bash
