@@ -521,10 +521,18 @@ export function activate(context: vscode.ExtensionContext): void {
     warn,
     notify: (message) => void vscode.window.showInformationMessage(message),
   });
+  // Tab switches transiently report no active editor; without an editor the
+  // languageId falls back to 'plaintext' and Copilot looks off — a state that
+  // immediately flips back. Not a real Copilot change: skip it.
+  const copilotUpdate = () => {
+    if (vscode.window.activeTextEditor !== undefined) {
+      void copilotPause.update();
+    }
+  };
   void copilotPause.update();
   context.subscriptions.push(
-    vscode.extensions.onDidChange(() => void copilotPause.update()),
-    vscode.window.onDidChangeActiveTextEditor(() => void copilotPause.update()),
+    vscode.extensions.onDidChange(copilotUpdate),
+    vscode.window.onDidChangeActiveTextEditor(copilotUpdate),
   );
 
   const templateSync = new TemplateFieldSync({
@@ -541,7 +549,7 @@ export function activate(context: vscode.ExtensionContext): void {
         || event.affectsConfiguration('github.copilot.nextEditSuggestions.enabled')
         || event.affectsConfiguration('tlc.yieldToCopilot')
       ) {
-        void copilotPause.update();
+        copilotUpdate();
       }
       if (!event.affectsConfiguration('tlc')) {
         return;
