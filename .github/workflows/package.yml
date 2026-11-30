@@ -130,3 +130,16 @@ jobs:
         with:
           files: '*.vsix'
           generate_release_notes: true
+      # Publishing lives here, not in a release-triggered workflow: the release
+      # above is created with GITHUB_TOKEN, and GitHub never starts workflows
+      # from events that token creates.
+      - name: publish to VS Code Marketplace
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: npx vsce publish --no-dependencies --packagePath *.vsix
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      - name: publish to Open VSX Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: npx ovsx publish --packagePath *.vsix -p "$OPEN_VSX_TOKEN"
+        env:
+          OPEN_VSX_TOKEN: ${{ secrets.OPEN_VSX_TOKEN }}
