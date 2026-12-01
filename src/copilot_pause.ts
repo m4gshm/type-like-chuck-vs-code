@@ -18,6 +18,8 @@ export interface CopilotPauseHost {
 export class CopilotPause {
   private prev: boolean | undefined;
   private autoDisabled = false;
+  private notifiedDisabled = false;
+  private notifiedEnabled = false;
 
   constructor(private readonly host: CopilotPauseHost) {}
 
@@ -43,14 +45,20 @@ export class CopilotPause {
       await this.host.setCompletionsEnabled(false);
       this.host.onDisabled();
       this.host.refreshStatusBar();
-      this.host.warn('GitHub Copilot detected: Type like Chuck completions disabled.');
-      this.host.notify(`${BRAND} completions are disabled because GitHub Copilot is enabled. ${BRAND} re-enables automatically when Copilot turns off.`);
+      if (!this.notifiedDisabled) {
+        this.notifiedDisabled = true;
+        this.host.warn('GitHub Copilot detected: Type like Chuck completions disabled.');
+        this.host.notify(`${BRAND} completions are disabled because GitHub Copilot is enabled. ${BRAND} re-enables automatically when Copilot turns off.`);
+      }
     } else if (!active && this.autoDisabled) {
       this.autoDisabled = false;
       if (!firstCheck) {
         await this.host.setCompletionsEnabled(true);
         this.host.refreshStatusBar();
-        this.host.notify('GitHub Copilot is off: Type like Chuck completions re-enabled.');
+        if (!this.notifiedEnabled) {
+          this.notifiedEnabled = true;
+          this.host.notify('GitHub Copilot is off: Type like Chuck completions re-enabled.');
+        }
       }
     }
   }
