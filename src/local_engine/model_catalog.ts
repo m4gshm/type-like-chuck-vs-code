@@ -44,7 +44,7 @@ const CATALOG: Record<LocalModelId, LocalModelSpec> = {
   },
 };
 
-export const LOCAL_MODEL_IDS: LocalModelId[] = ['Qwen2.5-Coder 0.5B', 'Qwen2.5-Coder 1.5B', 'Qwen2.5-Coder 3B'];
+export const LOCAL_MODEL_IDS: LocalModelId[] = Object.keys(CATALOG) as LocalModelId[];
 
 export function isLocalModelId(value: string): value is LocalModelId {
   return Object.prototype.hasOwnProperty.call(CATALOG, value);
@@ -54,7 +54,11 @@ export function localModel(id: LocalModelId): LocalModelSpec {
   return CATALOG[id];
 }
 
+export function hfResolveUrl(repo: string, fileName: string, hfBase: string = DEFAULT_HF_BASE): string {
+  return `${hfBase.replace(/\/+$/, '')}/${repo}/resolve/main/${fileName}`;
+}
+
 export function localModelUrl(id: LocalModelId, hfBase: string = DEFAULT_HF_BASE): string {
   const model = CATALOG[id];
-  return `${hfBase.replace(/\/+$/, '')}/${model.repo}/resolve/main/${model.fileName}`;
+  return hfResolveUrl(model.repo, model.fileName, hfBase);
 }

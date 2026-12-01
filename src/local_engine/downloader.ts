@@ -5,7 +5,8 @@ import { pipeline } from 'stream/promises';
 import { request as httpRequest } from 'http';
 import { request as httpsRequest } from 'https';
 import { HttpsProxyAgent } from 'https-proxy-agent';
-import { messageOf } from '../errors';
+import { isAbortError, messageOf } from '../errors';
+import { sleep } from './timing';
 
 type ProxyAgentInstance = InstanceType<typeof HttpsProxyAgent>;
 
@@ -58,23 +59,6 @@ function nodeRequest(url: URL, agent: ProxyAgentInstance | undefined, signal: Ab
     req.end();
   });
 }
-
-const sleep = (ms: number, signal: AbortSignal | undefined): Promise<void> =>
-  new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Download canceled', 'AbortError'));
-      return;
-    }
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(new DOMException('Download canceled', 'AbortError'));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort);
-  });
 
 const REDIRECT_LIMIT = 5;
 
@@ -139,9 +123,9 @@ export async function downloadFile({ url, destination, onProgress, signal, fetch
       await downloadOnce({ url, destination, onProgress, signal, fetchImpl });
       return;
     } catch (err) {
-      const canceled = err instanceof Error && err.name === 'AbortError';
+      const canceledError = isAbortError(err);
       const clientError = err instanceof HttpError && err.status < 500;
-      if (canceled || clientError || attempt >= 3) {
+      if (canceledError || clientError || attempt >= 3) {
         throw err;
       }
       await sleep(retryDelayMs, signal);
@@ -150,6 +134,10 @@ export async function downloadFile({ url, destination, onProgress, signal, fetch
 }
 
 async function downloadOnce({ url, destination, onProgress, signal, fetchImpl }: DownloadOptions): Promise<void> {
+  const totalBytesOf = (headers: { get(name: string): string | null }): number | undefined => {
+    const totalHeader = headers.get('content-length');
+    return totalHeader !== null && Number.isFinite(+totalHeader) ? Number(totalHeader) : undefined;
+  };
   let totalBytes: number | undefined;
   let source: Readable;
   if (fetchImpl !== undefined) {
@@ -162,8 +150,7 @@ async function downloadOnce({ url, destination, onProgress, signal, fetchImpl }:
     if (!response.ok || response.body === null) {
       throw new HttpError(response.status, url);
     }
-    const totalHeader = response.headers.get('content-length');
-    totalBytes = totalHeader !== null && Number.isFinite(+totalHeader) ? Number(totalHeader) : undefined;
+    totalBytes = totalBytesOf(response.headers);
     source = Readable.fromWeb(response.body as import('stream/web').ReadableStream);
   } else {
     let response: Awaited<ReturnType<typeof defaultRequest>>;
@@ -175,8 +162,7 @@ async function downloadOnce({ url, destination, onProgress, signal, fetchImpl }:
     if (response.status !== 200) {
       throw new HttpError(response.status, url);
     }
-    const totalHeader = response.headers.get('content-length');
-    totalBytes = totalHeader !== null && Number.isFinite(+totalHeader) ? Number(totalHeader) : undefined;
+    totalBytes = totalBytesOf(response.headers);
     source = response.body;
   }
   const partFile = `${destination}.part`;

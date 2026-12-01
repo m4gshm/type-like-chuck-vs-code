@@ -1,6 +1,6 @@
 import { rm } from 'fs/promises';
 import { join } from 'path';
-import { isLocalModelId, LocalModelId, LocalModelSpec, localModel, DEFAULT_HF_BASE } from './model_catalog';
+import { isLocalModelId, LocalModelId, LocalModelSpec, localModel, DEFAULT_HF_BASE, hfResolveUrl } from './model_catalog';
 import { IrFormat, IrModelSpec, irModel } from './ir_model_catalog';
 import { MlxModelSpec, mlxModel } from './mlx_model_catalog';
 import { EnginePaths } from './paths';
@@ -34,7 +34,7 @@ export const catalogModelDir = (paths: EnginePaths, kind: EngineKind, modelId: s
 };
 
 export const dirModelFileUrl = (spec: DirModelSpec, fileName: string, hfBase: string = DEFAULT_HF_BASE): string =>
-  `${hfBase.replace(/\/+$/, '')}/${spec.repo}/resolve/main/${fileName}`;
+  hfResolveUrl(spec.repo, fileName, hfBase);
 
 const ggufFilePath = (paths: EnginePaths, modelId: string): string => {
   const model = isLocalModelId(modelId) ? localModel(modelId) : undefined;

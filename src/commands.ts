@@ -3,6 +3,7 @@ import { BRAND } from './brand';
 
 import type { ExtensionConfig, LocalDevice } from './config';
 import type { ApiKeyStorage } from './api_key_storage';
+import { effectiveApiKey } from './api_key_storage';
 import type { CompletionsClient, ModelInfo } from './completions_client';
 import type { CompletionProvider } from './completion_provider';
 import type { CompletionState } from './completion_state';
@@ -11,7 +12,8 @@ import type { StatusBar } from './status_bar';
 import type { ConnectionWatchdog } from './connection_watchdog';
 import type { PartialLineActionStore } from './partial_line_action';
 import { pickSupportedModel } from './model_selection';
-import { ResetTarget } from './local_engine/engine_manager';
+import type { ModelDownloadChoice, ResetTarget } from './local_engine/engine_manager';
+import { DISTRO_CHOICE_DOWNLOAD } from './local_engine/provisioning';
 import { localModelDiskDialog, localModelPickerItems } from './local_engine/model_picker';
 import { bundledMlxRunnerPath, bundledOvgenaiRunnerPath } from './local_engine/bundled_runners';
 import { messageOf } from './errors';
@@ -36,7 +38,7 @@ export interface TlcCommandDeps {
   warn: (message: string) => void;
 }
 
-const updateTlcSetting = async (key: string, value: unknown): Promise<void> => {
+export const updateTlcSetting = async (key: string, value: unknown): Promise<void> => {
   await vscode.workspace.getConfiguration('tlc').update(key, value, vscode.ConfigurationTarget.Global);
 };
 
@@ -50,6 +52,90 @@ export const pickLocalModelFromDisk = async (kind: ExtensionConfig['localEngineK
     title: `${BRAND}: Select Local Model From Disk`,
   });
   return file?.[0]?.fsPath;
+};
+
+export type DistroAsker = (kind: 'ovgenai' | 'llama.cpp') => Promise<string | typeof DISTRO_CHOICE_DOWNLOAD | undefined>;
+
+/**
+ * The picked folder persists as tlc.local.distroDir so later starts skip the
+ * question. The "Download" choice is remembered for the session: a retried
+ * download starts again instead of re-asking (the answer is reset by restart).
+ */
+export const createDistroAsker = (): DistroAsker => {
+  let distroDecision: Awaited<ReturnType<DistroAsker>> | undefined;
+  return async (kind) => {
+    if (distroDecision !== undefined) {
+      return distroDecision;
+    }
+    const kindLabel = kind === 'ovgenai' ? 'OpenVINO GenAI runtime' : 'llama.cpp build';
+    const items = [
+      { label: '$(cloud-download) Download', detail: `Download the ${kindLabel} archive on demand`, value: DISTRO_CHOICE_DOWNLOAD },
+      { label: '$(folder-opened) Use an existing folder…', detail: `Pick an unpacked ${kindLabel} on disk (saved to tlc.local.distroDir)`, value: 'disk' as const },
+      { label: '$(close) Cancel', detail: 'Do not start the local engine now', value: 'cancel' as const },
+    ];
+    // A dismissal (a click outside, e.g. into the log pane) re-opens the
+    // question; the start resets only through the explicit Cancel item.
+    for (;;) {
+      const chosen = await vscode.window.showQuickPick(items, {
+        title: `${BRAND}: Local Engine Runtime`,
+        placeHolder: `Download the ${kindLabel} or use an existing unpacked distribution?`,
+        ignoreFocusOut: true,
+      });
+      if (chosen === undefined) {
+        continue;
+      }
+      if (chosen.value === 'cancel') {
+        return undefined;
+      }
+      if (chosen.value === DISTRO_CHOICE_DOWNLOAD) {
+        distroDecision = DISTRO_CHOICE_DOWNLOAD;
+        return DISTRO_CHOICE_DOWNLOAD;
+      }
+      const folder = await vscode.window.showOpenDialog({
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false,
+        title: `${BRAND}: Select Unpacked Engine Distribution`,
+      });
+      if (folder?.[0] !== undefined) {
+        const dir = folder[0].fsPath;
+        await updateTlcSetting('local.distroDir', dir);
+        distroDecision = dir;
+        return dir;
+      }
+    }
+  };
+};
+
+/** The pick persists as tlc.local.model so later starts skip the question. */
+export const createModelDownloadAsker = (): ((currentId: string, choices: ModelDownloadChoice[]) => Promise<string | undefined>) => {
+  const kCancelPick = '__cancel__';
+  return async (currentId, choices) => {
+    // A dismissal (a click outside, e.g. into the log pane) re-opens the
+    // question; the start resets only through the explicit Cancel item.
+    for (;;) {
+      const picked = await vscode.window.showQuickPick(
+        [
+          ...choices.map((c) => ({
+            label: `${c.downloaded ? '$(check)' : '$(cloud-download)'} ${c.label}`,
+            description: c.id === currentId ? '$(check) configured' : undefined,
+            detail: c.detail,
+            id: c.id,
+          })),
+          { label: '$(close) Cancel', description: undefined, detail: 'Do not download a model now', id: kCancelPick as ModelDownloadChoice['id'] },
+        ],
+        {
+          title: `${BRAND}: Local Model Download`,
+          placeHolder: 'The configured model is not downloaded yet — choose which model to download',
+          ignoreFocusOut: true,
+        },
+      );
+      if (picked === undefined) {
+        continue;
+      }
+      return picked.id === (kCancelPick as ModelDownloadChoice['id']) ? undefined : picked.id;
+    }
+  };
 };
 
 /**
@@ -123,12 +209,12 @@ export const registerTlcCommands = (deps: TlcCommandDeps): vscode.Disposable[] =
           `${BRAND}: tlc.openai.apiKey is set in the settings and takes precedence over the secret-stored key.`,
         );
       }
-      await deps.setApiKey(config().apiKey.length > 0 ? config().apiKey : (key.length === 0 ? undefined : key));
+      await deps.setApiKey(effectiveApiKey(config().apiKey, key.length === 0 ? undefined : key));
       void vscode.window.showInformationMessage(`${BRAND} API key updated.`);
     }),
     vscode.commands.registerCommand('tlc.clearApiKey', async () => {
       await deps.apiKeyStorage.clear();
-      await deps.setApiKey(config().apiKey.length > 0 ? config().apiKey : undefined);
+      await deps.setApiKey(effectiveApiKey(config().apiKey, undefined));
       void vscode.window.showInformationMessage(`${BRAND} API key cleared.`);
     }),
     vscode.commands.registerCommand('tlc.testConnection', () => deps.reportServerReachability()),

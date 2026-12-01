@@ -2,6 +2,16 @@ import { spawn } from 'child_process';
 import { connect as netConnect } from 'net';
 import type { Socket } from 'net';
 import { createInterface } from 'readline';
+import { canceled } from '../errors';
+
+/** Parses one stdout line as a runner protocol event; undefined for non-JSON noise. */
+const parseEvent = (line: string): Record<string, unknown> | undefined => {
+  try {
+    return JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+};
 
 export interface StdioRunnerStartOptions {
   runnerPath: string;
@@ -253,17 +263,13 @@ export async function probeRunnerVersion(runnerPath: string, libraryDirs: string
     child.on('error', () => finish(undefined));
     child.on('close', () => {
       for (const line of out.split('\n')) {
-        try {
-          const event = JSON.parse(line) as Record<string, unknown>;
-          if (event.type === 'version') {
-            finish({
-              app: typeof event.app === 'string' ? event.app : undefined,
-              ovGenai: typeof event.ovGenai === 'string' ? event.ovGenai : undefined,
-            });
-            return;
-          }
-        } catch {
-          // Not JSON — e.g. loader error text from an old runner; keep scanning.
+        const event = parseEvent(line);
+        if (event?.type === 'version') {
+          finish({
+            app: typeof event.app === 'string' ? event.app : undefined,
+            ovGenai: typeof event.ovGenai === 'string' ? event.ovGenai : undefined,
+          });
+          return;
         }
       }
       finish(undefined);
@@ -367,7 +373,7 @@ export async function startStdioRunner(options: StdioRunnerStartOptions, deps: S
       const onAbort = (): void => {
         cleanup();
         child.kill();
-        reject(new DOMException('Canceled', 'AbortError'));
+        reject(canceled());
       };
       if (armIdle) {
         progressListeners.push(armIdle);
@@ -394,10 +400,8 @@ export async function startStdioRunner(options: StdioRunnerStartOptions, deps: S
       // Non-JSON stdout lines (e.g. OpenVINO logs from old runner builds) are
       // skipped: keep scanning until a real event arrives.
       const onLine = (line: string): void => {
-        let event: Record<string, unknown>;
-        try {
-          event = JSON.parse(line) as Record<string, unknown>;
-        } catch {
+        const event = parseEvent(line);
+        if (event === undefined) {
           log(`${label}: non-JSON stdout line dropped: ${line.slice(0, 200)}`);
           return;
         }
@@ -523,7 +527,7 @@ export async function connectSharedRunner(options: SharedConnectOptions, deps: S
       socket.destroy();
       reject(err);
     };
-    const onAbort = (): void => fail(new DOMException('Canceled', 'AbortError'));
+    const onAbort = (): void => fail(canceled());
     // A client can connect while the runner is mid-NPU-compile (15+ min for a
     // 3B nf4 model): the wait must outlast the compile, not a 10-min default.
     timer = setTimeout(() => fail(new Error(`${label} shared runner did not become ready in time`)), options.readyTimeoutMs ?? 30 * 60_000);
@@ -533,10 +537,8 @@ export async function connectSharedRunner(options: SharedConnectOptions, deps: S
     }
     options.signal?.addEventListener('abort', onAbort, { once: true });
     const onLine = (line: string): void => {
-      let event: Record<string, unknown>;
-      try {
-        event = JSON.parse(line) as Record<string, unknown>;
-      } catch {
+      const event = parseEvent(line);
+      if (event === undefined) {
         return;
       }
       if (event.type === 'ready') {

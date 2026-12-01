@@ -1,4 +1,3 @@
-import { DEFAULT_HF_BASE } from './model_catalog';
 import { LocalModelId } from './model_catalog';
 
 export interface MlxModelSpec {
@@ -54,6 +53,3 @@ export function mlxModel(id: LocalModelId): MlxModelSpec {
   return MLX_CATALOG[id];
 }
 
-export function mlxModelFileUrl(spec: MlxModelSpec, fileName: string, hfBase: string = DEFAULT_HF_BASE): string {
-  return `${hfBase.replace(/\/+$/, '')}/${spec.repo}/resolve/main/${fileName}`;
-}

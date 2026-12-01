@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_LOCAL_MODEL, isLocalModelId, LOCAL_MODEL_IDS, localModel, localModelUrl } from '../../local_engine/model_catalog';
+import { DEFAULT_LOCAL_MODEL, hfResolveUrl, isLocalModelId, LOCAL_MODEL_IDS, localModel, localModelUrl } from '../../local_engine/model_catalog';
 
 describe('local model catalog', () => {
   it('offers 0.5B, 1.5B and 3B', () => {
@@ -20,6 +20,9 @@ describe('local model catalog', () => {
   it('supports mirror base urls', () => {
     expect(localModelUrl('Qwen2.5-Coder 0.5B', 'https://hf-mirror.internal/')).toBe(
       'https://hf-mirror.internal/bartowski/Qwen2.5-Coder-0.5B-GGUF/resolve/main/Qwen2.5-Coder-0.5B-Q4_K_M.gguf',
+    );
+    expect(hfResolveUrl('vendor/repo', 'file.bin', 'https://hf.example//')).toBe(
+      'https://hf.example/vendor/repo/resolve/main/file.bin',
     );
   });
 
