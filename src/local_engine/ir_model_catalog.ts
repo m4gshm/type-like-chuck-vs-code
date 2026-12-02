@@ -1,4 +1,4 @@
-import { DEFAULT_HF_BASE } from './model_catalog';
+import { DEFAULT_HF_BASE, hfResolveUrl } from './model_catalog';
 import { LocalModelId } from './model_catalog';
 
 export interface IrModelSpec {
@@ -99,5 +99,5 @@ export function irModel(id: LocalModelId, format: IrFormat = 'nf4'): IrModelSpec
 }
 
 export function irModelFileUrl(spec: IrModelSpec, fileName: string, hfBase: string = DEFAULT_HF_BASE): string {
-  return `${hfBase.replace(/\/+$/, '')}/${spec.repo}/resolve/main/${fileName}`;
+  return hfResolveUrl(spec.repo, fileName, hfBase);
 }

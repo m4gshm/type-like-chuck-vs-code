@@ -2,6 +2,11 @@ import * as vscode from 'vscode';
 
 const SECRET_KEY = 'tlc.apiKey';
 
+/** The plaintext tlc.apiKey setting overrides secret storage when non-empty. */
+export function effectiveApiKey(settingKey: string, secret: string | undefined): string | undefined {
+  return settingKey.length > 0 ? settingKey : secret;
+}
+
 /** Stores the API key in VS Code secret storage (the recommended home; the
  * plaintext tlc.apiKey setting overrides it, see extension.ts). */
 export class ApiKeyStorage {

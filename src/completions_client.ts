@@ -1,6 +1,6 @@
 import { BRAND } from './brand';
 import OpenAI from 'openai';
-import { messageOf } from './errors';
+import { isAbortError, messageOf } from './errors';
 import { maskReservedTokens } from './prompt';
 import { consumeChunks } from './response_filter';
 import { FimTemplate } from './templates/types';
@@ -221,10 +221,6 @@ export class CompletionsClient {
       throw new CompletionError('connection', `Cannot reach the completions API (${this.getBaseUrl()}): ${messageOf(err)}`, err);
     }
   }
-}
-
-export function isAbortError(err: unknown): boolean {
-  return err instanceof Error ? err.name === 'AbortError' : false;
 }
 
 

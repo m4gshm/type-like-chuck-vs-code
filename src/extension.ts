@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { readConfig, ExtensionConfig } from './config';
-import { ApiKeyStorage } from './api_key_storage';
+import { ApiKeyStorage, effectiveApiKey as effectiveApiKeyOf } from './api_key_storage';
 import { CompletionsClient, ModelInfo } from './completions_client';
 import { CompletionProvider } from './completion_provider';
 import { PartialLineCodeActions } from './completion_code_actions';
@@ -15,8 +15,7 @@ import { pickTemplateForModel } from './model_selection';
 import { MODEL_POLL_INTERVAL_MS, modelIdsKey } from './model_polling';
 import { CopilotEnableSetting } from './copilot_gate';
 import { CopilotPause } from './copilot_pause';
-import { EngineManager, ModelDownloadChoice } from './local_engine/engine_manager';
-import { DISTRO_CHOICE_DOWNLOAD } from './local_engine/provisioning';
+import { EngineManager } from './local_engine/engine_manager';
 import { ENGINE_STATUS } from './local_engine/engine_status';
 import { DEFAULT_LOCAL_MODEL } from './local_engine/model_catalog';
 import { effectiveLocalModel, localModelDisplayName, localModelSpec } from './local_engine/model_picker';
@@ -27,7 +26,7 @@ import { TemplateFieldSync } from './template_fields';
 import { LocalModeStatusUi } from './local_mode_status';
 import { normalizeLocalModelSetting, offerLocalEngine } from './startup_prompts';
 import { BRAND } from './brand';
-import { registerTlcCommands, pickLocalModelFromDisk, presentModelQuickPick, TlcCommandDeps } from './commands';
+import { registerTlcCommands, pickLocalModelFromDisk, presentModelQuickPick, updateTlcSetting, createDistroAsker, createModelDownloadAsker, TlcCommandDeps } from './commands';
 import { messageOf } from './errors';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -46,9 +45,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const modelConfig = new ModelConfig(
     {
       readConfig: readConfig,
-      updateSetting: async (key, value) => {
-        await vscode.workspace.getConfiguration('tlc').update(key === 'model' ? 'openai.model' : key, value, vscode.ConfigurationTarget.Global);
-      },
+      updateSetting: (key, value) => updateTlcSetting(key === 'model' ? 'openai.model' : key, value),
       warn: warn,
       info: info,
       notify: (message) => void vscode.window.showInformationMessage(message),
@@ -73,7 +70,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (suggestion === undefined || suggestion === selected) {
       return;
     }
-    await vscode.workspace.getConfiguration('tlc').update('promptTemplate', suggestion, vscode.ConfigurationTarget.Global);
+    await updateTlcSetting('promptTemplate', suggestion);
     templates = buildTemplateRegistry(suggestion, config().customTemplate);
     void vscode.window.showInformationMessage(
       `${BRAND}: template "${suggestion}" selected to match model "${modelId}".`,
@@ -146,80 +143,8 @@ export function activate(context: vscode.ExtensionContext): void {
     enginePhaseLabel: () => localEnginePhaseLabel(),
     modelName: () => localModelName(),
   });
-  // The picked folder persists as tlc.local.distroDir so later starts skip the question.
-  // The "Download" choice is remembered for the session: a retried download
-  // starts again instead of re-asking (the answer per sesion reset by restart).
-  let distroDecision: Awaited<ReturnType<typeof askDistroOrDownload>> | undefined;
-  const askDistroOrDownload = async (kind: 'ovgenai' | 'llama.cpp'): Promise<string | typeof DISTRO_CHOICE_DOWNLOAD | undefined> => {
-    if (distroDecision !== undefined) {
-      return distroDecision;
-    }
-    const kindLabel = kind === 'ovgenai' ? 'OpenVINO GenAI runtime' : 'llama.cpp build';
-    const items = [
-      { label: '$(cloud-download) Download', detail: `Download the ${kindLabel} archive on demand`, value: DISTRO_CHOICE_DOWNLOAD },
-      { label: '$(folder-opened) Use an existing folder…', detail: `Pick an unpacked ${kindLabel} on disk (saved to tlc.local.distroDir)`, value: 'disk' as const },
-      { label: '$(close) Cancel', detail: 'Do not start the local engine now', value: 'cancel' as const },
-    ];
-    // A dismissal (a click outside, e.g. into the log pane) re-opens the
-    // question; the start resets only through the explicit Cancel item.
-    for (;;) {
-      const chosen = await vscode.window.showQuickPick(items, {
-        title: `${BRAND}: Local Engine Runtime`,
-        placeHolder: `Download the ${kindLabel} or use an existing unpacked distribution?`,
-        ignoreFocusOut: true,
-      });
-      if (chosen === undefined) {
-        continue;
-      }
-      if (chosen.value === 'cancel') {
-        return undefined;
-      }
-      if (chosen.value === DISTRO_CHOICE_DOWNLOAD) {
-        distroDecision = DISTRO_CHOICE_DOWNLOAD;
-        return DISTRO_CHOICE_DOWNLOAD;
-      }
-      const folder = await vscode.window.showOpenDialog({
-        canSelectFiles: false,
-        canSelectFolders: true,
-        canSelectMany: false,
-        title: `${BRAND}: Select Unpacked Engine Distribution`,
-      });
-      if (folder?.[0] !== undefined) {
-        const dir = folder[0].fsPath;
-        await vscode.workspace.getConfiguration('tlc').update('local.distroDir', dir, vscode.ConfigurationTarget.Global);
-        distroDecision = dir;
-        return dir;
-      }
-    }
-  };
-  // The pick persists as tlc.local.model so later starts skip the question.
-  const kCancelPick = '__cancel__';
-  const askModelDownload = async (currentId: string, choices: ModelDownloadChoice[]): Promise<string | undefined> => {
-    // A dismissal (a click outside, e.g. into the log pane) re-opens the
-    // question; the start resets only through the explicit Cancel item.
-    for (;;) {
-      const picked = await vscode.window.showQuickPick(
-        [
-          ...choices.map((c) => ({
-            label: `${c.downloaded ? '$(check)' : '$(cloud-download)'} ${c.label}`,
-            description: c.id === currentId ? '$(check) configured' : undefined,
-            detail: c.detail,
-            id: c.id,
-          })),
-          { label: '$(close) Cancel', description: undefined, detail: 'Do not download a model now', id: kCancelPick as ModelDownloadChoice['id'] },
-        ],
-        {
-          title: `${BRAND}: Local Model Download`,
-          placeHolder: 'The configured model is not downloaded yet — choose which model to download',
-          ignoreFocusOut: true,
-        },
-      );
-      if (picked === undefined) {
-        continue;
-      }
-      return picked.id === (kCancelPick as ModelDownloadChoice['id']) ? undefined : picked.id;
-    }
-  };
+  const askDistroOrDownload = createDistroAsker();
+  const askModelDownload = createModelDownloadAsker();
   const engineManager = new EngineManager({
     platform: process.platform,
     arch: process.arch,
@@ -243,6 +168,7 @@ export function activate(context: vscode.ExtensionContext): void {
       apiKeyEnabled: config().localApiKeyEnabled,
       sharedRunner: config().localSharedRunner,
       sharedRunnerTransport: config().localSharedRunnerTransport,
+      cacheMaxAgeDays: config().localCacheMaxAgeDays,
     }),
     onStatus: (status) => localModeUi.handle(status),
     onProgress: engineTasks.onDownloadProgress,
@@ -257,8 +183,8 @@ export function activate(context: vscode.ExtensionContext): void {
     askModelDownload,
     isWindowFocused: () => vscode.window.state.focused,
     setLocalModel: async (id) => {
-      await vscode.workspace.getConfiguration('tlc').update('local.model', id, vscode.ConfigurationTarget.Global);
-      await vscode.workspace.getConfiguration('tlc').update('local.customModelPath', undefined, vscode.ConfigurationTarget.Global);
+      await updateTlcSetting('local.model', id);
+      await updateTlcSetting('local.customModelPath', undefined);
     },
   });
 
@@ -475,13 +401,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
 
   /** Effective API key: the tlc.apiKey setting wins over secret storage. */
-  const effectiveApiKey = async (): Promise<string | undefined> => {
-    const fromSettings = config().apiKey;
-    if (fromSettings.length > 0) {
-      return fromSettings;
-    }
-    return apiKeyStorage.get();
-  };
+  const effectiveApiKey = async (): Promise<string | undefined> => effectiveApiKeyOf(config().apiKey, await apiKeyStorage.get());
   const syncApiKey = async () => client.setApiKey(await effectiveApiKey());
 
   context.subscriptions.push(
@@ -538,7 +458,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const templateSync = new TemplateFieldSync({
     registry: () => templates,
     getSetting: (key) => vscode.workspace.getConfiguration('tlc').get<string>(key),
-    clearSetting: (key) => vscode.workspace.getConfiguration('tlc').update(key, undefined, vscode.ConfigurationTarget.Global),
+    clearSetting: (key) => updateTlcSetting(key, undefined),
   });
 
   context.subscriptions.push(
@@ -568,7 +488,7 @@ export function activate(context: vscode.ExtensionContext): void {
         && ['prefix', 'suffix', 'middle', 'stop'].some((s) => event.affectsConfiguration(`tlc.${s}`))
       ) {
         if (config().promptTemplate !== 'custom') {
-          await vscode.workspace.getConfiguration('tlc').update('promptTemplate', 'custom', vscode.ConfigurationTarget.Global);
+          await updateTlcSetting('promptTemplate', 'custom');
         }
       }
 
@@ -597,10 +517,10 @@ export function activate(context: vscode.ExtensionContext): void {
         // revert to the previous catalog model when the dialog is canceled.
         const picked = await pickLocalModelFromDisk(config().localEngineKind);
         if (picked !== undefined) {
-          await vscode.workspace.getConfiguration('tlc').update('local.customModelPath', picked, vscode.ConfigurationTarget.Global);
+          await updateTlcSetting('local.customModelPath', picked);
         } else {
           const revert = previous.localModel.length > 0 && previous.localModel !== 'custom' ? previous.localModel : DEFAULT_LOCAL_MODEL;
-          await vscode.workspace.getConfiguration('tlc').update('local.model', revert, vscode.ConfigurationTarget.Global);
+          await updateTlcSetting('local.model', revert);
           warn(`${BRAND} local engine: model "custom" was canceled — reset to ${revert}.`);
         }
       } else if (modeChanged) {
@@ -662,7 +582,7 @@ export function activate(context: vscode.ExtensionContext): void {
       storedModel: vscode.workspace.getConfiguration('tlc').get<string>('local.model', ''),
       customModelPath: vscode.workspace.getConfiguration('tlc').get<string>('local.customModelPath', ''),
       defaultModel: DEFAULT_LOCAL_MODEL,
-      updateModel: async (value) => vscode.workspace.getConfiguration('tlc').update('local.model', value, vscode.ConfigurationTarget.Global),
+      updateModel: (value) => updateTlcSetting('local.model', value),
       warn,
       notify: (message) => void vscode.window.showWarningMessage(message),
     });
@@ -692,7 +612,7 @@ export function activate(context: vscode.ExtensionContext): void {
         baseUrl: config().baseUrl,
         dismissed: context.globalState.get<boolean>(LOCAL_ENGINE_OFFER_DISMISSED) === true,
         ask,
-        setMode: async (mode) => vscode.workspace.getConfiguration('tlc').update('mode', mode, vscode.ConfigurationTarget.Global),
+        setMode: (mode) => updateTlcSetting('mode', mode),
         dismiss: async () => context.globalState.update(LOCAL_ENGINE_OFFER_DISMISSED, true),
       });
     }

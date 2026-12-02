@@ -1,9 +1,9 @@
 import { BRAND } from '../brand';
 import { existsSync } from 'fs';
-import { mkdir, rm } from 'fs/promises';
+import { mkdir, readdir, rm, stat } from 'fs/promises';
 import { join } from 'path';
 import { LocalDevice } from '../config';
-import { messageOf } from '../errors';
+import { canceled, isAbortError, messageOf } from '../errors';
 import { SupportedDevice, deviceChain, NPU_CONTEXT_LENGTH } from './device';
 import { npuGeneration } from './capability';
 import { pickTemplateForModel } from '../model_selection';
@@ -17,7 +17,8 @@ import { EnginePaths } from './paths';
 import { ovGenaiLibDir, ovGenaiTbbDir } from './ov_runtime';
 import { probeRunnerVersion, RunningStdioRunner, StdioRunnerStartOptions, connectSharedRunner, startStdioRunner, type SharedConnectDeps } from './stdio_runner';
 import { SharedRunnerOptions, ScannedRecord, deleteRecord, ensureListenDir, findLiveMatch, isPidAlive, localListenEndpoint, newToken, recordKey, writeRecord } from './runner_discovery';
-import { ProvisioningHost, acquireProvisionLock, ensureDirModel, ensureGgufModel, ensureLlamaEngine, ensureOvGenaiRuntime, isProvisioningLocked, sleep } from './provisioning';
+import { ProvisioningHost, acquireProvisionLock, ensureDirModel, ensureGgufModel, ensureLlamaEngine, ensureOvGenaiRuntime, waitForWindowFocus } from './provisioning';
+import { sleep } from './timing';
 
 export type ResetTarget = 'engine' | 'model' | 'cache';
 
@@ -45,6 +46,8 @@ export interface EngineManagerSettings {
   sharedRunner: boolean;
   /** Shared-runner transport: platform pipe/socket, localhost TCP, or pipe with a TCP fallback. */
   sharedRunnerTransport: 'pipe' | 'tcp' | 'auto';
+  /** Days a GPU kernel-cache file may stay unread before deletion; 0 disables the cleanup. */
+  cacheMaxAgeDays: number;
 }
 
 /** One entry of the "which model to download" picker. */
@@ -142,7 +145,7 @@ export class EngineManager {
         const engine = await attempt(activeDevice);
         return { engine, device: activeDevice, fallbacks };
       } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
+        if (isAbortError(err)) {
           throw err;
         }
         const next = devices[devices.indexOf(activeDevice) + 1];
@@ -208,14 +211,14 @@ export class EngineManager {
         // whose family cannot be recognized may not fit the FIM pipeline.
         this.host.warn(`${BRAND} local engine: model "${settings.modelPath}" was not validated for FIM completions — quality may vary.`);
       }
+      if (settings.modelPath.length === 0 && !isLocalModelId(settings.modelId)) {
+        throw new Error(`Unknown local model "${settings.modelId}".`);
+      }
       if (settings.engineKind === 'ovgenai') {
         return await this.startOvgenai(paths, settings);
       }
       if (settings.engineKind === 'mlx') {
         return await this.startMlx(paths, settings);
-      }
-      if (settings.modelPath.length === 0 && !isLocalModelId(settings.modelId)) {
-        throw new Error(`Unknown local model "${settings.modelId}".`);
       }
       let model = isLocalModelId(settings.modelId) ? localModel(settings.modelId) : undefined;
       if (model !== undefined) {
@@ -261,7 +264,7 @@ export class EngineManager {
     } catch (err) {
       // A user-initiated cancel (dismissed question, aborted download) is
       // already silent at the task level — don't paint the status bar red.
-      if (err instanceof Error && err.name === 'AbortError') {
+      if (isAbortError(err)) {
         // A user cancel must not leave the status bar spinning on "starting".
         this.host.onStatus({ status: ENGINE_STATUS.error, message: 'start canceled' });
       } else {
@@ -342,7 +345,7 @@ export class EngineManager {
     } catch (err) {
       // Any adoption failure (nothing listening, half-dead orphan, handshake
       // mismatch) falls through to spawn — only a user cancel aborts.
-      if (err instanceof Error && err.name === 'AbortError') {
+      if (isAbortError(err)) {
         throw err;
       }
       this.host.log(`${label}: no runner to adopt on ${pipeName} (${messageOf(err)})`);
@@ -390,7 +393,7 @@ export class EngineManager {
             // The failed child had its pid written by onSpawned: the record
             // must point at the *successful* spawn, so allow a rewrite.
             recordWritten = false;
-            await new Promise((r) => setTimeout(r, 2000));
+            await sleep(2000, undefined);
             continue;
           }
           // The endpoint owner is a live runner of this combo whose record was
@@ -484,7 +487,7 @@ export class EngineManager {
       }
       let connected: RunningStdioRunner | undefined;
       for (let attempt = 0; attempt < 5 && connected === undefined; attempt++) {
-        await new Promise((r) => setTimeout(r, 2000));
+        await sleep(2000, undefined);
         if (!isPidAlive(record.pid)) {
           break;
         }
@@ -511,9 +514,6 @@ export class EngineManager {
     const runnerPath = settings.ovgenaiRunnerPath;
     if (runnerPath === undefined || runnerPath.length === 0) {
       throw new Error(`The OpenVINO GenAI runner is not bundled for ${this.host.platform}/${this.host.arch}.`);
-    }
-    if (settings.modelPath.length === 0 && !isLocalModelId(settings.modelId)) {
-      throw new Error(`Unknown local model "${settings.modelId}".`);
     }
     const baseModel = isLocalModelId(settings.modelId) ? irModel(settings.modelId) : undefined;
     // The NPU leads the auto chain only for NPU generation 4+ hardware.
@@ -548,6 +548,7 @@ export class EngineManager {
     }
 
     let runner: RunningStdioRunner | undefined;
+    await this.pruneGpuKernelCache();
     let activeDevice: SupportedDevice;
     let lastModelPath = '';
     const started = await this.startWithDeviceFallback(devices, async (device) => {
@@ -589,6 +590,36 @@ export class EngineManager {
     return status;
   }
 
+  /**
+   * .cl_cache kernel blobs go stale with driver/runtime updates; .blob files are compiled models — never delete those.
+   * A cache file is unused when neither its mtime nor atime (refreshed by the OS on read) is recent.
+   */
+  private async pruneGpuKernelCache(): Promise<void> {
+    const maxAgeDays = this.host.settings().cacheMaxAgeDays;
+    if (maxAgeDays <= 0) {
+      return;
+    }
+    const maxAgeMs = maxAgeDays * 24 * 60 * 60 * 1000;
+    const dir = join(this.host.paths().modelCacheDir, 'gpu-blobs');
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => undefined);
+    if (entries === undefined) {
+      return;
+    }
+    const now = Date.now();
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.cl_cache')) {
+        continue;
+      }
+      const file = join(dir, entry.name);
+      const stats = await stat(file).catch(() => undefined);
+      const lastUsed = stats === undefined ? undefined : Math.max(stats.atimeMs, stats.mtimeMs);
+      if (lastUsed !== undefined && now - lastUsed > maxAgeMs) {
+        this.host.log(`ovgenai: pruning unused GPU kernel cache: ${file}`);
+        await rm(file, { recursive: true, force: true }).catch((error) => this.host.log(`ovgenai: failed to prune GPU kernel cache ${file}: ${String(error)}`));
+      }
+    }
+  }
+
   private stdioStatus(runner: RunningStdioRunner, settings: EngineManagerSettings, modelPath: string, device?: SupportedDevice): EngineStatus {
     return {
       status: ENGINE_STATUS.ready,
@@ -615,9 +646,6 @@ export class EngineManager {
     if (runnerPath === undefined || runnerPath.length === 0) {
       throw new Error(`The MLX runner is not bundled for ${this.host.platform}/${this.host.arch} (macOS arm64 only).`);
     }
-    if (settings.modelPath.length === 0 && !isLocalModelId(settings.modelId)) {
-      throw new Error(`Unknown local model "${settings.modelId}".`);
-    }
     let model = isLocalModelId(settings.modelId) ? mlxModel(settings.modelId) : undefined;
     if (model !== undefined) {
       this.host.log('mlx: checking the model catalog');
@@ -628,42 +656,21 @@ export class EngineManager {
     const modelPath = await ensureDirModel(this.provisioningHost, paths, model, settings, this.activeSignal);
     this.host.log(`mlx: model ready at ${modelPath} — starting the runner`);
     this.host.onStatus({ status: ENGINE_STATUS.starting });
-    if (settings.sharedRunner) {
-      const runner = await this.startSharedRunner(
-        paths.engineRoot,
-        'mlx',
-        settings,
-        {
-          runnerPath,
-          modelPath,
-          contextLength: model !== undefined ? model.contextLength : CUSTOM_MODEL_CONTEXT_LENGTH,
-          label: 'mlx',
-          onUnexpectedExit: (message) => this.handleUnexpectedExit(`mlx ${message}`),
-          onStderr: (line) => this.host.log(`mlx: ${line}`),
-          signal: this.activeSignal,
-        },
-        'mlx',
-      );
-      this.engine = runner;
-      const status = this.stdioStatus(runner, settings, modelPath, 'gpu');
-      this.host.onStatus(status);
-      return status;
-    }
+    const spawnOptions: StdioRunnerStartOptions = {
+      runnerPath,
+      modelPath,
+      contextLength: model !== undefined ? model.contextLength : CUSTOM_MODEL_CONTEXT_LENGTH,
+      label: 'mlx',
+      onUnexpectedExit: (message) => this.handleUnexpectedExit(`mlx ${message}`),
+      onStderr: (line) => this.host.log(`mlx: ${line}`),
+      signal: this.activeSignal,
+    };
     // Metal is the only MLX backend; no device fallback chain.
-    const runner = await startStdioRunner(
-      {
-        runnerPath,
-        modelPath,
-        contextLength: model !== undefined ? model.contextLength : CUSTOM_MODEL_CONTEXT_LENGTH,
-        label: 'mlx',
-        onUnexpectedExit: (message) => this.handleUnexpectedExit(`mlx ${message}`),
-        onStderr: (line) => this.host.log(`mlx: ${line}`),
-        signal: this.activeSignal,
-      },
-      this.host,
-    );
+    const runner = settings.sharedRunner
+      ? await this.startSharedRunner(paths.engineRoot, 'mlx', settings, spawnOptions, 'mlx')
+      : await startStdioRunner(spawnOptions, this.host);
     this.engine = runner;
-    const status = this.stdioStatus(runner, settings, modelPath);
+    const status = this.stdioStatus(runner, settings, modelPath, settings.sharedRunner ? 'gpu' : undefined);
     this.host.onStatus(status);
     return status;
   }
@@ -691,23 +698,13 @@ export class EngineManager {
     this.modelDownloadAsked = true;
     // The question goes only to the focused window; a background window waits
     // (or skips the question entirely once a peer took over provisioning).
-    for (;;) {
-      if (isProvisioningLocked(paths.engineRoot)) {
-        return;
-      }
-      if (this.host.isWindowFocused?.() ?? true) {
-        break;
-      }
-      this.host.onStatus({
-        status: ENGINE_STATUS.awaitingInput,
-        prompt: 'waiting: activate this window to choose which model to download',
-      });
-      await sleep(2000, this.activeSignal);
+    if (!(await waitForWindowFocus(this.host, paths.engineRoot, this.activeSignal, 'waiting: activate this window to choose which model to download'))) {
+      return;
     }
     this.host.onStatus({ status: ENGINE_STATUS.awaitingInput, prompt: 'choose which model to download' });
     const chosen = await ask(settings.modelId, choices);
     if (chosen === undefined) {
-      throw new DOMException('Canceled', 'AbortError');
+      throw canceled();
     }
     if (chosen !== settings.modelId) {
       settings.modelId = chosen;

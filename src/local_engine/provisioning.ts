@@ -2,8 +2,10 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'fs';
 import { mkdir, readdir, rename, rm, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
 import { DownloadProgress, downloadFile } from './downloader';
+import { sleep } from './timing';
 import { extractArchive } from './extract';
 import { ENGINE_STATUS, EngineStatus } from './engine_status';
+import { canceled } from '../errors';
 import { DirModelSpec, dirModelFileUrl } from './kind_catalog';
 import { LocalModelSpec, localModelUrl } from './model_catalog';
 import { EnginePaths } from './paths';
@@ -61,36 +63,23 @@ async function askDistroThenDownload<T>(deps: {
   downloadAsset: () => Promise<T>;
 }): Promise<T> {
   const ask = deps.host.askDistroOrDownload;
-  if (ask !== undefined) {
-    // Only the focused window asks: background windows wait until they are
-    // activated (or until a peer takes over provisioning and the question
-    // becomes moot).
-    for (;;) {
-      if (isProvisioningLocked(deps.engineRoot)) {
-        break;
-      }
-      if ((deps.host.isWindowFocused?.() ?? true)) {
-        break;
-      }
-      deps.host.onStatus({
-        status: ENGINE_STATUS.awaitingInput,
-        prompt: 'waiting: activate this window to choose the local engine runtime setup',
-      });
-      await sleep(2000, deps.signal);
+  if (ask !== undefined && await waitForWindowFocus(
+    deps.host,
+    deps.engineRoot,
+    deps.signal,
+    'waiting: activate this window to choose the local engine runtime setup',
+  )) {
+    // A status before the question: it blocks the flow, and the progress
+    // toast would otherwise keep showing the previous stage.
+    deps.host.onStatus({ status: ENGINE_STATUS.awaitingInput, prompt: deps.prompt });
+    const choice = await ask(deps.kind);
+    if (choice === undefined) {
+      throw canceled();
     }
-    if (!isProvisioningLocked(deps.engineRoot)) {
-      // A status before the question: it blocks the flow, and the progress
-      // toast would otherwise keep showing the previous stage.
-      deps.host.onStatus({ status: ENGINE_STATUS.awaitingInput, prompt: deps.prompt });
-      const choice = await ask(deps.kind);
-      if (choice === undefined) {
-        throw new DOMException('Canceled', 'AbortError');
-      }
-      if (choice !== DISTRO_CHOICE_DOWNLOAD) {
-        return deps.useLocalDistro(choice);
-      }
-      await deps.host.claimProvisioning?.(deps.engineRoot);
+    if (choice !== DISTRO_CHOICE_DOWNLOAD) {
+      return deps.useLocalDistro(choice);
     }
+    await deps.host.claimProvisioning?.(deps.engineRoot);
   }
   return deps.downloadAsset();
 }
@@ -98,23 +87,35 @@ async function askDistroThenDownload<T>(deps: {
 /** The provisioning lock owner within this process (claims are idempotent). */
 let claimedBy: number | undefined;
 
-/** Pauses with abort support; shared by the provisioning wait loops. */
-export const sleep = (ms: number, signal: AbortSignal | undefined): Promise<void> =>
-  new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Download canceled', 'AbortError'));
-      return;
+/** Only the focused window asks; a background window waits until activated
+ * (or until a peer takes over provisioning and the question becomes moot).
+ * Returns true when focused, false when a peer holds the provisioning lock. */
+export async function waitForWindowFocus(
+  host: ProvisioningHost,
+  engineRoot: string,
+  signal: AbortSignal | undefined,
+  waitingPrompt: string,
+): Promise<boolean> {
+  for (;;) {
+    if (isProvisioningLocked(engineRoot)) {
+      return false;
     }
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(new DOMException('Download canceled', 'AbortError'));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort);
-  });
+    if (host.isWindowFocused?.() ?? true) {
+      return true;
+    }
+    host.onStatus({ status: ENGINE_STATUS.awaitingInput, prompt: waitingPrompt });
+    await sleep(2000, signal);
+  }
+}
+
+/** The pid stored in a marker/lock file, or undefined when absent/unreadable. */
+const readPid = (file: string): number | undefined => {
+  try {
+    return (JSON.parse(readFileSync(file, 'utf8')) as { pid: number }).pid;
+  } catch {
+    return undefined;
+  }
+};
 
 /**
  * Cross-window download coordination: a `<destination>.downloading` marker
@@ -129,12 +130,7 @@ export async function waitForPeerDownload(
 ): Promise<boolean> {
   const marker = `${destination}.downloading`;
   for (;;) {
-    let ownerPid: number | undefined;
-    try {
-      ownerPid = (JSON.parse(readFileSync(marker, 'utf8')) as { pid: number }).pid;
-    } catch {
-      // No marker or unreadable: nobody is downloading.
-    }
+    const ownerPid = readPid(marker);
     if (ownerPid !== undefined && isPidAlive(ownerPid)) {
       if (existsSync(destination)) {
         return true;
@@ -155,12 +151,8 @@ export async function waitForPeerDownload(
 
 /** True while a live window owns the provisioning leadership. */
 export function isProvisioningLocked(engineRoot: string): boolean {
-  try {
-    const { pid } = JSON.parse(readFileSync(join(engineRoot, 'provisioning.lock'), 'utf8')) as { pid: number };
-    return pid !== process.pid && isPidAlive(pid);
-  } catch {
-    return false;
-  }
+  const pid = readPid(join(engineRoot, 'provisioning.lock'));
+  return pid !== undefined && pid !== process.pid && isPidAlive(pid);
 }
 
 /**
@@ -179,12 +171,7 @@ export async function acquireProvisionLock(
   }
   const lock = join(engineRoot, 'provisioning.lock');
   for (;;) {
-    let ownerPid: number | undefined;
-    try {
-      ownerPid = (JSON.parse(readFileSync(lock, 'utf8')) as { pid: number }).pid;
-    } catch {
-      // No lock or unreadable: nobody is preparing.
-    }
+    const ownerPid = readPid(lock);
     if (ownerPid !== undefined && ownerPid !== process.pid && isPidAlive(ownerPid)) {
       host.onStatus({
         status: ENGINE_STATUS.awaitingInput,
@@ -207,13 +194,8 @@ export async function acquireProvisionLock(
   }
   return async () => {
     claimedBy = undefined;
-    try {
-      const own = (JSON.parse(readFileSync(lock, 'utf8')) as { pid: number }).pid === process.pid;
-      if (own) {
-        await rm(lock, { force: true });
-      }
-    } catch {
-      // Already gone.
+    if (readPid(lock) === process.pid) {
+      await rm(lock, { force: true }).catch(() => undefined);
     }
   };
 }
@@ -419,6 +401,16 @@ export async function ensureOvGenaiRuntime(
   return root;
 }
 
+const customModelPath = (settings: { modelPath: string; modelId: string }): string | undefined => {
+  if (settings.modelPath.length === 0) {
+    return undefined;
+  }
+  if (!existsSync(settings.modelPath)) {
+    throw new Error(`Local model file or directory not found: ${settings.modelPath}`);
+  }
+  return settings.modelPath;
+};
+
 export async function ensureGgufModel(
   host: ProvisioningHost,
   paths: EnginePaths,
@@ -426,11 +418,9 @@ export async function ensureGgufModel(
   settings: { modelPath: string; modelId: string; huggingfaceUrl: string },
   signal: AbortSignal | undefined,
 ): Promise<string> {
-  if (settings.modelPath.length > 0) {
-    if (!existsSync(settings.modelPath)) {
-      throw new Error(`Local model file or directory not found: ${settings.modelPath}`);
-    }
-    return settings.modelPath;
+  const custom = customModelPath(settings);
+  if (custom !== undefined) {
+    return custom;
   }
   if (model === undefined) {
     throw new Error(`Unknown local model "${settings.modelId}".`);
@@ -454,11 +444,9 @@ export async function ensureDirModel(
   settings: { modelPath: string; modelId: string; huggingfaceUrl: string },
   signal: AbortSignal | undefined,
 ): Promise<string> {
-  if (settings.modelPath.length > 0) {
-    if (!existsSync(settings.modelPath)) {
-      throw new Error(`Local model file or directory not found: ${settings.modelPath}`);
-    }
-    return settings.modelPath;
+  const custom = customModelPath(settings);
+  if (custom !== undefined) {
+    return custom;
   }
   if (spec === undefined) {
     throw new Error(`Unknown local model "${settings.modelId}".`);
